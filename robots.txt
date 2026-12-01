@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://xencypro.github.io/XencyNote/sitemap.xml
