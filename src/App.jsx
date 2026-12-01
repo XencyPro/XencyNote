@@ -44,34 +44,53 @@ function readPreferences() {
 function sanitizeHtml(html = '') {
   const doc = new DOMParser().parseFromString(String(html || ''), 'text/html');
   const allowed = new Set(['P','BR','H1','H2','H3','H4','H5','H6','STRONG','B','EM','I','U','S','STRIKE','UL','OL','LI','BLOCKQUOTE','PRE','CODE','A','DIV','SPAN','DETAILS','SUMMARY']);
-  [...doc.body.querySelectorAll('*')].forEach((el) => {
-    if (!allowed.has(el.tagName)) { el.replaceWith(...el.childNodes); return; }
-    [...el.attributes].forEach((attr) => {
-      const name = attr.name.toLowerCase();
-      const safeClass = name==='class' && (el.tagName==='SPAN' || (el.tagName==='DETAILS' && attr.value==='code-snippet'));
-      const safeOpen  = name==='open'  && el.tagName==='DETAILS';
-      if (name.startsWith('on') || (name==='class'&&!safeClass) || (name==='open'&&!safeOpen) || (name!=='style'&&!['href','target','rel','class','data-language','open'].includes(name))) el.removeAttribute(attr.name);
-    });
-    const align = el.style?.textAlign?.toLowerCase();
-    el.removeAttribute('style');
-    if (['left','center','right','justify'].includes(align)) el.style.textAlign = align;
-    if (el.tagName === 'SPAN') {
-      const safeClasses = (el.getAttribute('class') || '').split(/\s+/).filter(n => /^hljs-[a-z0-9_-]+$/i.test(n));
-      if (safeClasses.length) el.setAttribute('class', safeClasses.join(' ')); else el.removeAttribute('class');
+  const discard = new Set(['SCRIPT','STYLE','IFRAME','OBJECT','EMBED','SVG','MATH','TEMPLATE','NOSCRIPT','NOEMBED','NOFRAMES','XMP','PLAINTEXT']);
+  const htmlNamespace = 'http://www.w3.org/1999/xhtml';
+  const safeHref = value => {
+    try {
+      const url = new URL(value);
+      if (!['http:','https:','mailto:','tel:'].includes(url.protocol)) return '';
+      if ((url.protocol==='http:'||url.protocol==='https:')&&!url.hostname) return '';
+      if ((url.protocol==='mailto:'||url.protocol==='tel:')&&!url.pathname) return '';
+      return url.href;
+    } catch { return ''; }
+  };
+  const serialize = node => {
+    if (node.nodeType === Node.TEXT_NODE) return escapeHtml(node.nodeValue || '');
+    if (node.nodeType !== Node.ELEMENT_NODE) return '';
+    const tag = node.tagName;
+    if (node.namespaceURI !== htmlNamespace || discard.has(tag)) return '';
+    const children = [...node.childNodes].map(serialize).join('');
+    if (!allowed.has(tag)) return children;
+
+    const attrs = [];
+    const addAttr = (name, value) => attrs.push(` ${name}="${escapeHtml(value)}"`);
+    const align = node.style?.textAlign?.toLowerCase();
+    if (['left','center','right','justify'].includes(align)) addAttr('style', `text-align:${align}`);
+    if (tag === 'SPAN') {
+      const classes = (node.getAttribute('class') || '').split(/\s+/).filter(name => /^hljs-[a-z0-9_-]+$/i.test(name));
+      if (classes.length) addAttr('class', classes.join(' '));
     }
-    if (el.tagName === 'DETAILS' && el.getAttribute('class') !== 'code-snippet') el.removeAttribute('class');
-    if (el.tagName === 'PRE') {
-      const language = (el.getAttribute('data-language') || '').toLowerCase();
-      if (/^(javascript|typescript|python|json|html|css|bash|plaintext)$/.test(language)) el.setAttribute('data-language', language);
-      else el.removeAttribute('data-language');
-    } else el.removeAttribute('data-language');
-    if (el.tagName === 'A') {
-      const href = el.getAttribute('href') || '';
-      if (!/^(https?:\/\/|mailto:|tel:)/i.test(href)) el.removeAttribute('href');
-      else { el.setAttribute('target', '_blank'); el.setAttribute('rel', 'noopener noreferrer nofollow'); }
+    if (tag === 'DETAILS') {
+      if (node.getAttribute('class') === 'code-snippet') addAttr('class', 'code-snippet');
+      if (node.hasAttribute('open')) addAttr('open', '');
     }
-  });
-  return doc.body.innerHTML;
+    if (tag === 'PRE') {
+      const language = (node.getAttribute('data-language') || '').toLowerCase();
+      if (/^(javascript|typescript|python|json|html|css|bash|plaintext)$/.test(language)) addAttr('data-language', language);
+    }
+    if (tag === 'A') {
+      const href = safeHref(node.getAttribute('href') || '');
+      if (href) {
+        addAttr('href', href);
+        addAttr('target', '_blank');
+        addAttr('rel', 'noopener noreferrer nofollow');
+      }
+    }
+    const open = `<${tag.toLowerCase()}${attrs.join('')}>`;
+    return tag === 'BR' ? open : `${open}${children}</${tag.toLowerCase()}>`;
+  };
+  return [...doc.body.childNodes].map(serialize).join('');
 }
 
 const escapeHtml = text => String(text).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -396,6 +415,43 @@ function RichEditor({ value, onChange, placeholder, minHeight = 110, fontSize = 
     h.bookmark = captureEditorSelection(editor); bookmarkRef.current = h.bookmark;
     onChange(next);
   };
+  const insertRichTextHtml = html => {
+    const editor = ref.current;
+    if (!editor) return;
+    document.execCommand('insertHTML', false, sanitizeHtml(html));
+    editor.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const handlePaste = event => {
+    const html = event.clipboardData?.getData('text/html');
+    if (!html) return;
+    event.preventDefault();
+    insertRichTextHtml(html);
+  };
+  const handleDrop = event => {
+    const html = event.dataTransfer?.getData('text/html');
+    if (!html) return;
+    event.preventDefault();
+    const editor = ref.current;
+    if (!editor) return;
+    let range = document.caretRangeFromPoint?.(event.clientX, event.clientY);
+    if (!range) {
+      const position = document.caretPositionFromPoint?.(event.clientX, event.clientY);
+      if (position) {
+        range = document.createRange();
+        range.setStart(position.offsetNode, position.offset);
+        range.collapse(true);
+      }
+    }
+    if (range && editor.contains(range.startContainer)) {
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+    } else {
+      const selection = window.getSelection();
+      if (!selection?.rangeCount || !editor.contains(selection.getRangeAt(0).commonAncestorContainer)) return;
+    }
+    insertRichTextHtml(html);
+  };
   const handleKeyDown = event => {
     if (event.ctrlKey || event.metaKey) { const k = event.key.toLowerCase(); if (k==='z') { event.preventDefault(); event.shiftKey ? restoreHistory('redo') : restoreHistory('undo'); return; } if (k==='y') { event.preventDefault(); restoreHistory('redo'); return; } }
     bookmarkRef.current = captureEditorSelection(ref.current); historyRef.current.bookmark = bookmarkRef.current;
@@ -417,11 +473,13 @@ function RichEditor({ value, onChange, placeholder, minHeight = 110, fontSize = 
       }
     }
   };
-  const isEmpty = !sanitizeHtml(value || '').replace(/<[^>]+>/g, '').trim();
+  const sanitizedValue = sanitizeHtml(value || '');
+  const parsedValue = new DOMParser().parseFromString(sanitizedValue, 'text/html');
+  const isEmpty = !(parsedValue.body.textContent || '').trim();
   return <div className="rich-editor-group space-y-1">
     {toolbarPortal(active, <RichToolbar editorRef={ref} rangeRef={rangeRef} undo={() => restoreHistory('undo')} redo={() => restoreHistory('redo')} canUndo={canUndo} canRedo={canRedo}/>)}
     <span className="sr-only" role="status" aria-live="polite">{copyStatus}</span>
-    <div ref={ref} contentEditable suppressContentEditableWarning onFocus={onActivate} onInput={handleInput} onKeyDown={handleKeyDown} onKeyUp={rememberSel} onMouseUp={rememberSel} onClick={handleEditorClick} data-empty={isEmpty} data-placeholder={placeholder} className="rich-editor rounded-lg border px-4 py-3 leading-7 outline-none focus:ring-2" style={{ minHeight, fontSize }}/>
+    <div ref={ref} contentEditable suppressContentEditableWarning onFocus={onActivate} onInput={handleInput} onPaste={handlePaste} onDrop={handleDrop} onKeyDown={handleKeyDown} onKeyUp={rememberSel} onMouseUp={rememberSel} onClick={handleEditorClick} data-empty={isEmpty} data-placeholder={placeholder} className="rich-editor rounded-lg border px-4 py-3 leading-7 outline-none focus:ring-2" style={{ minHeight, fontSize }}/>
   </div>;
 }
 
@@ -1128,6 +1186,7 @@ export default function App() {
           </div>}
         </div>
         <button type="button" onClick={()=>setViewMode(true)} className="side-action" title="View workspace" aria-label="View workspace"><Eye size={15}/><span>View</span></button>
+        <button type="button" onClick={save} disabled={!dirty||saving} className="side-action tablet-save-action" title={saving?'Saving…':dirty?'Save workspace':'Workspace saved'} aria-label="Save workspace"><Save size={15}/><span>Save</span></button>
         <button type="button" onClick={()=>setSettingsOpen(o=>!o)} className={`side-action ${settingsOpen?'active':''}`} title="Settings (Ctrl+,)"><Settings size={15}/><span>Settings</span></button>
       </div>
 

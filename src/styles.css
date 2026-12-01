@@ -85,6 +85,7 @@ button, input, textarea, select { font: inherit; }
 .side-action-wrap { min-width:0; width:100%; }
 .side-action-wrap > .side-action { width:100%; }
 .side-action { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:5px; min-height:54px; border:1px solid var(--border); border-radius:12px; background:var(--surface-muted); color:var(--muted); font-size:10px; font-weight:800; cursor:pointer; }
+.tablet-save-action { display:none; }
 .side-action:hover,.side-action.active { border-color:var(--accent); color:var(--accent); background:var(--accent-soft); }
 .sidebar-save-row { display:flex; align-items:center; gap:8px; min-width:0; padding:8px 0 0; }
 .save-indicator { width:8px; height:8px; flex:0 0 auto; border-radius:50%; background:#16a34a; }
@@ -489,6 +490,26 @@ button, input, textarea, select { font: inherit; }
   .font-controls { grid-template-columns:1fr 1fr; }.font-controls label:first-child { grid-column:1 / -1; }
   .link-first-row { grid-template-columns:1fr; }.link-card { gap:8px; padding:9px; }
   .task-card { gap:8px; padding:9px; }.task-meta { gap:6px; }
+}
+
+@media (min-width:481px) and (max-width:700px) {
+  .app-sidebar { position:sticky; top:0; gap:5px; padding:7px 10px; background:var(--surface); }
+  .sidebar-brand { padding-bottom:3px; }
+  .sidebar-workspace-name { padding:1px 2px; font-size:12px; }
+  .sidebar-actions { top:7px; right:10px; }
+  .side-action,.side-action-wrap > .side-action { width:30px; min-height:30px; }
+  .tablet-save-action { display:flex; }
+  .sidebar-bottom-save { display:none; }
+  .side-action:disabled { opacity:.45; cursor:not-allowed; }
+  .sidebar-save-row { gap:5px; }
+  .save-label { font-size:7px; }
+  .save-button { gap:4px; padding:5px 7px; font-size:8px; }
+  .sidebar-tools-heading { font-size:7px; }
+  .sidebar-tools { gap:3px; }
+  .sidebar-tool { min-height:28px; gap:4px; padding:0 7px; font-size:8px; }
+  .sidebar-spacer { display:none; }
+  .sidebar-outline { display:flex; max-height:none; gap:4px; overflow-x:auto; padding:0 0 2px; }
+  .sidebar-outline-item { flex:0 0 auto; min-height:27px; gap:5px; padding:0 7px; font-size:8px; }
 }
 
 
