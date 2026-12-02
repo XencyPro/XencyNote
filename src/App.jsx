@@ -267,28 +267,200 @@ function downloadBlob(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 function safeFilename(name) { return (name || 'xencynote').replace(/[^a-z0-9-_]/gi, '_'); }
+function expandBlocksForExport(blocks) {
+  return blocks.map(block => ({
+    ...block,
+    collapsed: false,
+    ...(block.type === 'code'
+      ? { snippets: (block.snippets || []).map(snippet => ({ ...snippet, collapsed: false })) }
+      : {}),
+  }));
+}
 
-function blockToPlainText(block) {
-  const lines = [`\n=== ${block.title} ===\n`];
-  if (block.type === 'text' || block.type === 'code') {
-    if (block.type === 'text') {
-      const div = document.createElement('div'); div.innerHTML = sanitizeHtml(block.content || '');
-      lines.push(div.textContent || '');
-    } else {
-      (block.snippets || []).forEach(s => { lines.push(`--- ${s.label} [${s.language}] ---\n${s.code || ''}`); });
+function rewriteCssUrls(css, baseUrl) {
+  return css.replace(/url\(\s*(?:(["'])(.*?)\1|([^)]*))\s*\)/gi, (match, _quote, quotedUrl, unquotedUrl) => {
+    const url = (quotedUrl ?? unquotedUrl ?? '').trim();
+    if (!url || /^(data:|blob:|#|var\()/i.test(url)) return match;
+    return `url(${JSON.stringify(new URL(url, baseUrl).href)})`;
+  });
+}
+function escapeRtf(value) {
+  let result = '';
+  for (const character of String(value ?? '')) {
+    const code = character.codePointAt(0);
+    if (character === '\\' || character === '{' || character === '}') result += `\\${character}`;
+    else if (character === '\n') result += '\\line ';
+    else if (character === '\r') continue;
+    else if (character === '\t') result += '\\tab ';
+    else if (code < 32) continue;
+    else if (code < 127) result += character;
+    else {
+      const units = code > 0xffff
+        ? [((code - 0x10000) >> 10) + 0xd800, ((code - 0x10000) & 0x3ff) + 0xdc00]
+        : [code];
+      result += units.map(unit => `\\u${unit > 0x7fff ? unit - 0x10000 : unit}?`).join('');
     }
-  } else if (block.type === 'checklist') {
-    (block.items || []).forEach(item => { lines.push(`${item.completed ? '[x]' : '[ ]'} ${item.text}${item.dueDate?' (due '+item.dueDate+')':''}`); });
-  } else if (block.type === 'color') {
-    (block.swatches || []).forEach(s => { lines.push(`${s.label} — ${s.hex} (${s.usage})`); });
-  } else if (block.type === 'font') {
-    (block.fonts || []).forEach(f => { lines.push(`${f.family} · ${f.usage} · ${f.weight}`); });
-  } else if (block.type === 'link') {
-    (block.links || []).forEach(l => { lines.push(`${l.platform}: ${l.url}`); });
-  } else if (block.type === 'table') {
-    (block.rows || []).forEach(row => { lines.push(row.join('\t')); });
   }
-  return lines.join('\n');
+  return result;
+}
+function richHtmlToRtf(html) {
+  const parsed = new DOMParser().parseFromString(sanitizeHtml(html), 'text/html');
+  const render = node => {
+    if (node.nodeType === Node.TEXT_NODE) return escapeRtf(node.nodeValue);
+    if (node.nodeType !== Node.ELEMENT_NODE) return '';
+    const content = [...node.childNodes].map(render).join('');
+    const tag = node.tagName;
+    if (tag === 'BR') return '\\line ';
+    if (tag === 'B' || tag === 'STRONG') return `{\\b ${content}}`;
+    if (tag === 'I' || tag === 'EM') return `{\\i ${content}}`;
+    if (tag === 'U') return `{\\ul ${content}}`;
+    if (tag === 'S' || tag === 'STRIKE') return `{\\strike ${content}}`;
+    if (tag === 'A') return `${content} (${escapeRtf(node.getAttribute('href') || '')})`;
+    if (tag === 'LI') return `\\pard\\li360\\fi-240 ${node.parentElement?.tagName === 'OL' ? '1.' : '\\bullet'}\\tab ${content}\\par `;
+    if (/^H[1-6]$/.test(tag)) return `{\\pard\\sb180\\sa80\\b\\fs${tag === 'H1' ? 36 : 28} ${content}\\par}`;
+    if (tag === 'PRE' || tag === 'CODE') return `{\\f1\\fs18 ${content}}`;
+    if (tag === 'BLOCKQUOTE') return `{\\pard\\li360\\ri180\\i ${content}\\par}`;
+    if (tag === 'P' || tag === 'DIV' || tag === 'DETAILS' || tag === 'SUMMARY') {
+      const align = { left:'\\ql', center:'\\qc', right:'\\qr', justify:'\\qj' }[node.style?.textAlign] || '';
+      return `{\\pard${align} ${content}\\par}`;
+    }
+    return content;
+  };
+  return [...parsed.body.childNodes].map(render).join('');
+}
+function imageDataToRtf(url, remainingBytes) {
+  const match = /^data:image\/(png|jpe?g|gif);base64,([a-z\d+/=\s]+)$/i.exec(String(url || ''));
+  if (!match) return '';
+  const encoded = match[2].replace(/\s/g, '');
+  if (Math.floor(encoded.length * 3 / 4) > remainingBytes + 2) return '';
+  const bytes = atob(encoded);
+  if (bytes.length > remainingBytes) return '';
+  let width = 0, height = 0;
+  const byte = index => bytes.charCodeAt(index);
+  if (match[1].toLowerCase() === 'png' && bytes.length >= 24) {
+    width = ((byte(16) << 24) | (byte(17) << 16) | (byte(18) << 8) | byte(19)) >>> 0;
+    height = ((byte(20) << 24) | (byte(21) << 16) | (byte(22) << 8) | byte(23)) >>> 0;
+  } else if (match[1].toLowerCase() === 'gif' && bytes.length >= 10) {
+    width = byte(6) | (byte(7) << 8);
+    height = byte(8) | (byte(9) << 8);
+  } else if (match[1].toLowerCase() !== 'png') {
+    let offset = 2;
+    while (offset + 9 < bytes.length) {
+      if (byte(offset) !== 0xff) { offset += 1; continue; }
+      const marker = byte(offset + 1);
+      offset += 2;
+      if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      const length = (byte(offset) << 8) | byte(offset + 1);
+      if (length < 2) break;
+      if ((marker >= 0xc0 && marker <= 0xc3 || marker >= 0xc5 && marker <= 0xc7 || marker >= 0xc9 && marker <= 0xcb || marker >= 0xcd && marker <= 0xcf) && offset + 7 < bytes.length) {
+        height = (byte(offset + 3) << 8) | byte(offset + 4);
+        width = (byte(offset + 5) << 8) | byte(offset + 6);
+        break;
+      }
+      offset += length;
+    }
+  }
+  const ratio = width && height ? Math.min(1, 9360 / (width * 15), 7200 / (height * 15)) : 1;
+  const widthGoal = width ? Math.round(width * 15 * ratio) : 4320;
+  const heightGoal = height ? Math.round(height * 15 * ratio) : 2880;
+  const type = match[1].toLowerCase() === 'png' ? 'pngblip' : match[1].toLowerCase() === 'gif' ? 'gifblip' : 'jpegblip';
+  let hex = '';
+  for (let offset = 0; offset < bytes.length; offset += 64) {
+    let line = '';
+    for (let index = offset; index < Math.min(offset + 64, bytes.length); index += 1) {
+      line += byte(index).toString(16).padStart(2, '0');
+    }
+    hex += `${line}\n`;
+  }
+  return { rtf:`{\\pict\\${type}\\picw${width || 288}\\pich${height || 192}\\picwgoal${widthGoal}\\pichgoal${heightGoal}\n${hex}}`, bytes:bytes.length };
+}
+function createRtfDocument({ brandName, globalNoteTitle, globalNote, quickNoteVisible, blocks, accent }) {
+  const fontNames = [...new Set(['Arial', 'Consolas', ...(blocks || []).flatMap(block =>
+    block.type === 'font' ? (block.fonts || []).map(font => String(font.family || '').trim()).filter(Boolean) : []
+  )])];
+  const fontIndexes = new Map(fontNames.map((name, index) => [name.toLowerCase(), index]));
+  const colorHexes = [...new Set([accent, ...(blocks || []).flatMap(block =>
+    block.type === 'color' ? (block.swatches || []).map(swatch => swatch.hex) : []
+  )].map(hex => String(hex || '').toUpperCase()).filter(hex => /^#[0-9a-f]{6}$/i.test(hex)))];
+  const colorIndexes = new Map(colorHexes.map((hex, index) => [hex, index + 1]));
+  const colorTable = colorHexes.map(hex =>
+    `\\red${parseInt(hex.slice(1, 3), 16)}\\green${parseInt(hex.slice(3, 5), 16)}\\blue${parseInt(hex.slice(5, 7), 16)};`
+  ).join('');
+  const fontTable = fontNames.map((name, index) =>
+    `{\\f${index}\\${index === 1 ? 'fmodern' : 'fnil'}\\fcharset0 ${escapeRtf(name.replace(/[;{}\\]/g, ' '))};}`
+  ).join('');
+  const paragraph = text => `\\pard\\sa100 ${text}\\par\n`;
+  const heading = text => `\\pard\\sb240\\sa120\\keepn\\b\\cf${colorIndexes.get(String(accent).toUpperCase()) || 0}\\fs28 ${escapeRtf(text)}\\b0\\cf0\\fs22\\par\n`;
+  let remainingImageBytes = 16 * 1024 * 1024;
+  const tableRow = (cells, isHeader = false) => {
+    if (!cells.length) return '';
+    const width = Math.floor(9360 / cells.length);
+    const columns = cells.map((_, index) => `\\cellx${width * (index + 1)}`).join('');
+    const contents = cells.map(cell => `\\intbl ${isHeader ? '\\b ' : ''}${escapeRtf(cell)}${isHeader ? '\\b0 ' : ''}\\cell`).join(' ');
+    return `\\trowd\\trgaph108\\trleft0${columns} ${contents}\\row\n`;
+  };
+
+  let body = `\\pard\\sb0\\sa60\\keepn\\b\\cf${colorIndexes.get(String(accent).toUpperCase()) || 0}\\fs40 ${escapeRtf(brandName)}\\b0\\cf0\\fs22\\par\n`;
+  body += `\\pard\\sa240\\cf0\\fs18 Workspace notes · Exported ${escapeRtf(new Date().toLocaleDateString())}\\fs22\\par\n`;
+  if (quickNoteVisible) {
+    body += heading(globalNoteTitle);
+    body += richHtmlToRtf(globalNote) || paragraph('');
+  }
+  (blocks || []).forEach(block => {
+    body += heading(block.title || block.type.toUpperCase());
+    if (block.type === 'text') {
+      body += richHtmlToRtf(block.content || '') || paragraph('');
+    } else if (block.type === 'code') {
+      (block.snippets || []).forEach(snippet => {
+        body += paragraph(`\\b ${escapeRtf(snippet.label || 'Code')} (${escapeRtf(snippet.language || 'text')})\\b0`);
+        body += paragraph(`\\f1\\fs18 ${escapeRtf(snippet.code || '')}\\f0\\fs22`);
+      });
+    } else if (block.type === 'checklist') {
+      (block.items || []).forEach(item => {
+        const state = item.completed ? '[x]' : '[ ]';
+        const details = [item.priority && `Priority: ${item.priority}`, item.dueDate && `Due: ${item.dueDate}`, item.notes].filter(Boolean).join(' · ');
+        body += paragraph(`${escapeRtf(state)} ${escapeRtf(item.text || 'Untitled task')}${details ? `  (${escapeRtf(details)})` : ''}`);
+      });
+    } else if (block.type === 'color') {
+      (block.swatches || []).forEach(swatch => {
+        const color = String(swatch.hex || '').toUpperCase();
+        const index = colorIndexes.get(color) || 0;
+        body += paragraph(`\\highlight${index} ${escapeRtf(color)}\\highlight0  ${escapeRtf(swatch.label || '')}  ${escapeRtf(swatch.usage || '')}`);
+      });
+    } else if (block.type === 'font') {
+      (block.fonts || []).forEach(font => {
+        const index = fontIndexes.get(String(font.family || 'Arial').toLowerCase()) ?? 0;
+        body += paragraph(`${escapeRtf(font.usage || 'Body')} · ${escapeRtf(font.weight || 'Regular')}`);
+        body += paragraph(`\\f${index}\\fs30 ${escapeRtf(font.sample || 'The quick brown fox jumps over the lazy dog.')}\\f0\\fs22`);
+      });
+    } else if (block.type === 'link') {
+      (block.links || []).forEach(link => {
+        body += paragraph(`\\b ${escapeRtf(link.platform || 'Link')}\\b0${link.category ? ` · ${escapeRtf(link.category)}` : ''}${link.description ? ` · ${escapeRtf(link.description)}` : ''}`);
+        body += paragraph(escapeRtf(link.url || ''));
+      });
+    } else if (block.type === 'table') {
+      (block.rows || []).forEach((row, index) => { body += tableRow(row.map(cell => String(cell ?? '')), index === 0); });
+    } else if (block.type === 'logo') {
+      const images = block.images || [];
+      const groups = [...new Set(['General', ...(block.groups || []), ...images.map(image => image.group || image.usage || 'General')])];
+      groups.forEach(group => {
+        const groupedImages = images.filter(image => (image.group || image.usage || 'General') === group);
+        body += paragraph(`\\b ${escapeRtf(group)}\\b0`);
+        groupedImages.forEach(image => {
+          body += paragraph(`${escapeRtf(image.name || 'Image')}${image.caption ? ` — ${escapeRtf(image.caption)}` : ''}${image.usage ? ` · ${escapeRtf(image.usage)}` : ''}`);
+          const picture = imageDataToRtf(image.url, remainingImageBytes);
+          if (picture) {
+            body += `${picture.rtf}\\par\n`;
+            remainingImageBytes -= picture.bytes;
+          } else {
+            body += paragraph('Image not embedded in this RTF file. Use the HTML export to view all images.');
+          }
+        });
+      });
+      if (!images.length) body += paragraph('No images.');
+    }
+  });
+  return `{\\rtf1\\ansi\\deff0\\uc1\\viewkind4\n{\\fonttbl${fontTable}}\n{\\colortbl;${colorTable}}\n${body}}`;
 }
 
 // ─── Toolbar ─────────────────────────────────────────────────────────────────
@@ -980,12 +1152,12 @@ export default function App() {
   const [blocks,     setBlocks]     = useState([]);
   const [globalNote, setGlobalNote] = useState('');
   const [globalNoteTitle, setGlobalNoteTitle] = useState('QUICK NOTE');
+  const [quickNoteVisible, setQuickNoteVisible] = useState(true);
   const [brandName,  setBrandName]  = useState('My Workspace');
   const [loading,    setLoading]    = useState(true);
   const [saving,     setSaving]     = useState(false);
   const [dirty,      setDirty]      = useState(false);
   const [status,     setStatus]     = useState('');
-  const [lastSaved,  setLastSaved]  = useState(null);
   const [preferences, setPreferences] = useState(readPreferences);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
@@ -996,6 +1168,7 @@ export default function App() {
   const fileInputRef = useRef(null);
   const revision  = useRef(0);
   const saveQueue = useRef(Promise.resolve());
+  const exportInProgress = useRef(false);
   const shortcutRef = useRef({ save: ()=>{}, exportPdf: ()=>{} });
 
   const setPreference = (k, v) => setPreferences(cur => normalizePreferences({...cur,[k]:v}));
@@ -1037,11 +1210,11 @@ export default function App() {
       const active = atPageBottom && visible.length ? visible[visible.length-1].section
         : visible.length ? visible.reduce((best,item)=>Math.abs(item.rect.top-68)<Math.abs(best.rect.top-68)?item:best).section
         : sections[0];
-      setActiveSectionId(active.dataset.sectionId||'quick-note');
+      setActiveSectionId(active.dataset.sectionId||blocks[0]?.id||'quick-note');
     }); };
     update(); window.addEventListener('scroll', update, {passive:true}); window.addEventListener('resize', update);
     return () => { cancelAnimationFrame(frame); window.removeEventListener('scroll', update); window.removeEventListener('resize', update); };
-  }, [blocks, search]);
+  }, [blocks, quickNoteVisible, search]);
 
   // load workspace
   useEffect(() => {
@@ -1055,6 +1228,7 @@ export default function App() {
         setBlocks(nextBlocks.length ? nextBlocks : [makeBlock('text')]);
         setGlobalNote(sanitizeHtml(data?.globalNote||''));
         setGlobalNoteTitle(String(data?.globalNoteTitle||'QUICK NOTE').slice(0,120));
+        setQuickNoteVisible(data?.quickNoteVisible !== false);
         setBrandName(String(data?.brandName||'My Workspace').slice(0,120));
         setStatus(data ? 'Workspace loaded from this device.' : 'New workspace ready.');
       } catch { if (active) setStatus('Could not load workspace.'); }
@@ -1085,22 +1259,18 @@ export default function App() {
     });
     markDirty();
   };
-  const jumpToSection = id => {
-    document.querySelector(`.workspace-content [data-section-id="${CSS.escape(id)}"]`)?.scrollIntoView({ behavior:'smooth', block:'start' });
-  };
-
   // save
   const save = useCallback(() => {
-    if (!dirty || loading) return;
+    if (exportInProgress.current || !dirty || loading) return;
     const ver = revision.current;
-    const snap = { version:1, brandName, globalNoteTitle, globalNote, blocks, savedAt: new Date().toISOString() };
+    const snap = { version:1, brandName, globalNoteTitle, globalNote, quickNoteVisible, blocks, savedAt: new Date().toISOString() };
     setSaving(true); setStatus('Saving…');
     saveQueue.current = saveQueue.current.catch(()=>{}).then(() => saveWorkspace(snap));
     saveQueue.current
-      .then(() => { setLastSaved(new Date()); if (revision.current===ver) { setDirty(false); setStatus('Saved on this device'); } })
+      .then(() => { if (revision.current===ver) { setDirty(false); setStatus('Saved on this device'); } })
       .catch(() => setStatus('Could not save. Check browser storage space.'))
       .finally(() => setSaving(false));
-  }, [blocks, brandName, dirty, globalNote, globalNoteTitle, loading]);
+  }, [blocks, brandName, dirty, globalNote, globalNoteTitle, loading, quickNoteVisible]);
 
   useEffect(() => {
     if (!dirty || loading || !preferences.autosave) return;
@@ -1109,25 +1279,125 @@ export default function App() {
 
   // ── Export: plain JSON backup ─────────────────────────────────────────────
   const exportJson = useCallback(() => {
-    const payload = { format:'xencynote-local-workspace', version:1, exportedAt:new Date().toISOString(), brandName, globalNoteTitle, globalNote, blocks, preferences:preferencesForExport(preferences) };
+    const payload = { format:'xencynote-local-workspace', version:1, exportedAt:new Date().toISOString(), brandName, globalNoteTitle, globalNote, quickNoteVisible, blocks, preferences:preferencesForExport(preferences) };
     downloadBlob(new Blob([JSON.stringify(payload,null,2)],{type:'application/json'}), `${safeFilename(brandName)}.json`);
-  }, [blocks, brandName, globalNote, globalNoteTitle, preferences]);
+  }, [blocks, brandName, globalNote, globalNoteTitle, preferences, quickNoteVisible]);
 
-  // ── Export: plain text ─────────────────────────────────────────────────────
-  const exportTxt = useCallback(() => {
-    const noteDiv = document.createElement('div'); noteDiv.innerHTML = sanitizeHtml(globalNote);
-    let text = `${brandName}\n${'='.repeat(brandName.length)}\n\n${globalNoteTitle}\n${noteDiv.textContent || ''}\n`;
-    blocks.forEach(b => { text += blockToPlainText(b); });
-    downloadBlob(new Blob([text],{type:'text/plain;charset=utf-8'}), `${safeFilename(brandName)}.txt`);
-  }, [blocks, brandName, globalNote, globalNoteTitle]);
+  // ── Export: rich text HTML document ────────────────────────────────────────
+  const exportRichText = () => {
+    const previous = { blocks, search, viewMode };
+    let shell;
+    let workspace;
+    exportInProgress.current = true;
+    try {
+      flushSync(() => {
+        setViewMode(true);
+        setSearch('');
+        setBlocks(expandBlocksForExport(blocks));
+      });
+      shell = document.querySelector('.app-shell');
+      workspace = document.querySelector('.workspace-content')?.cloneNode(true);
+    } finally {
+      flushSync(() => {
+        setViewMode(previous.viewMode);
+        setSearch(previous.search);
+        setBlocks(previous.blocks);
+      });
+      exportInProgress.current = false;
+    }
+    if (!shell || !workspace) {
+      setStatus('Could not export rich text. Workspace content was not found.');
+      return;
+    }
+
+    workspace.querySelectorAll('.editor-toolbar,.search-summary,.lightbox-backdrop').forEach(element => element.remove());
+    workspace.querySelectorAll('[src],a[href]').forEach(element => {
+      const attribute = element.hasAttribute('src') ? 'src' : 'href';
+      const value = element.getAttribute(attribute);
+      if (value && !/^(data:|blob:|https?:|mailto:|tel:|#)/i.test(value)) {
+        element.setAttribute(attribute, new URL(value, location.href).href);
+      }
+    });
+
+    const styles = [...document.styleSheets].map(sheet => {
+      const href = sheet.href ? new URL(sheet.href, location.href) : null;
+      if (href && href.origin !== location.origin) {
+        return `<link rel="stylesheet" href="${escapeHtml(href.href)}">`;
+      }
+      const css = [...sheet.cssRules].map(rule => rule.cssText).join('\n');
+      const baseUrl = href?.href || location.href;
+      return `<style>${rewriteCssUrls(css, baseUrl).replace(/<\/style/gi, '<\\/style')}</style>`;
+    }).join('\n');
+    const title = `${brandName} - XencyNote`;
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>${escapeHtml(title)}</title>
+  ${styles}
+  <style>
+    body { margin:0; min-width:320px; background:#fff; }
+    .export-document { min-height:100vh; padding:24px; }
+    .export-document { --app-bg:#fff; --surface:#fff; --surface-muted:#f8fafc; --text:#111827; --muted:#475569; --border:#dbe1ea; --editor-bg:#fff; --editor-text:#1f2937; color-scheme:light; background:#fff; color:#111827; }
+    .export-document .workspace-content { max-width:1100px; margin:0 auto; padding:0; }
+    .export-document .print-document-title { display:block; margin:0 0 18px; padding:0 0 10px; border-bottom:2px solid var(--border); }
+    .export-document .print-document-title h1 { margin:0; overflow-wrap:anywhere; }
+    .export-document .print-document-title p { margin:5px 0 0; color:var(--muted); font-size:11px; }
+    .export-document .workspace-note,.export-document .section-card { break-inside:avoid; border:1px solid var(--border); border-radius:12px; padding:18px; background:#fff; color:#111827; }
+    .export-document .section-title,.export-document .section-heading { color:#111827; }
+    .export-document .rich-editor-view { color:#1f2937; }
+    .export-document .editor-toolbar,.export-document .code-pane-actions,.export-document .code-pane-toggle,.export-document .section-actions,.export-document .section-collapse-button,.export-document .resource-zoom-button,.export-document .resource-delete-button,.export-document .lightbox-backdrop,.export-document button:not(.task-check),.export-document input,.export-document select,.export-document textarea { display:none!important; }
+    .export-document .task-check { pointer-events:none; }
+    .export-document .workspace-table { min-width:0; }
+    .export-document .workspace-table th,.export-document .workspace-table td { background:#fff; color:#111827; }
+    .export-document .code-pane { break-inside:avoid; }
+    @media(max-width:600px) { .export-document { padding:12px; } }
+  </style>
+</head>
+<body>
+  <div class="app-shell export-document" data-theme="light" data-viewmode="1" style="${escapeHtml(shell.getAttribute('style') || '')}">${workspace.outerHTML}</div>
+</body>
+</html>`;
+    downloadBlob(new Blob([html],{type:'text/html;charset=utf-8'}), `${safeFilename(brandName)}.html`);
+    setStatus('Rich text exported.');
+  };
+  const exportRtf = () => {
+    const rtf = createRtfDocument({
+      brandName, globalNoteTitle, globalNote, quickNoteVisible, blocks, accent:accent.value,
+    });
+    downloadBlob(new Blob([rtf],{type:'application/rtf;charset=utf-8'}), `${safeFilename(brandName)}.rtf`);
+    setStatus('RTF exported.');
+  };
 
   // ── Export: print / PDF ────────────────────────────────────────────────────
   const exportPdf = () => {
-    const wasViewMode = viewMode;
-    if (!wasViewMode) flushSync(() => setViewMode(true));
-    const restoreView = () => { if (!wasViewMode) setViewMode(false); };
-    window.addEventListener('afterprint', restoreView, { once:true });
-    window.print();
+    const previous = { blocks, search, viewMode };
+    exportInProgress.current = true;
+    let restored = false;
+    const restore = () => {
+      if (restored) return;
+      restored = true;
+      window.removeEventListener('afterprint', restore);
+      flushSync(() => {
+        setBlocks(previous.blocks);
+        setSearch(previous.search);
+        setViewMode(previous.viewMode);
+      });
+      exportInProgress.current = false;
+    };
+    flushSync(() => {
+      setBlocks(expandBlocksForExport(blocks));
+      setSearch('');
+      setViewMode(true);
+    });
+    window.addEventListener('afterprint', restore, { once:true });
+    try {
+      window.print();
+    } catch (error) {
+      restore();
+      setStatus(`Could not open the print dialog: ${error.message}`);
+    }
   };
 
   shortcutRef.current = { save, exportPdf };
@@ -1145,6 +1415,7 @@ export default function App() {
         setBlocks(data.blocks.map(normalizeImportedBlock).filter(Boolean));
         setGlobalNote(sanitizeHtml(data.globalNote||''));
         setGlobalNoteTitle(String(data.globalNoteTitle||'QUICK NOTE').slice(0,120));
+        setQuickNoteVisible(data.quickNoteVisible !== false);
         setBrandName(String(data.brandName||'Imported Workspace').slice(0,120));
         if (data.preferences) setPreferences(normalizePreferences({ ...data.preferences, googleFontsApiKey: preferences.googleFontsApiKey || '' }));
         markDirty(); setStatus('Imported. Saving…');
@@ -1157,92 +1428,62 @@ export default function App() {
   if (loading) return <div data-theme={resolvedTheme} className="app-shell min-h-screen flex items-center justify-center font-black tracking-widest">OPENING YOUR WORKSPACE…</div>;
 
   const query           = search.trim().toLowerCase();
-  const matchesGlobalNote = !query || sanitizeHtml(globalNote).replace(/<[^>]+>/g,' ').toLowerCase().includes(query);
+  const matchesGlobalNote = quickNoteVisible && (!query || sanitizeHtml(globalNote).replace(/<[^>]+>/g,' ').toLowerCase().includes(query));
   const visibleBlocks   = blocks.filter(b => !query || blockSearchText(b).includes(query));
   const matchedCount    = visibleBlocks.length + (query&&matchesGlobalNote?1:0);
   const themeResolved   = preferences.theme==='system' ? (systemDark?'dark':'light') : preferences.theme;
-  const activeBlock = blocks.find(block=>block.id===activeSectionId);
-  const activeLabel = activeSectionId==='quick-note' ? globalNoteTitle : activeBlock?.title || activeBlock?.type?.toUpperCase() || 'WORKSPACE';
-
   return <div data-theme={themeResolved} data-viewmode={viewMode?'1':undefined} style={{'--accent':accent.value,'--accent-soft':accent.soft,'--editor-font-size':`${preferences.fontSize}px`}} className="app-shell app-layout min-h-screen font-sans">
 
-    {/* ── Sidebar ── */}
-    <aside className="app-sidebar">
-      <div className="sidebar-brand"><span className="app-mark rounded-xl p-2 text-white"><Layout size={18}/></span><div><strong>XencyNote</strong><small>PRIVATE WORKSPACE</small></div></div>
-      <label className="sidebar-workspace-label" htmlFor="workspace-name">WORKSPACE</label>
-      <input id="workspace-name" aria-label="Workspace name" value={brandName} maxLength={120} onChange={e=>{setBrandName(e.target.value);markDirty();}} className="workspace-name sidebar-workspace-name" placeholder="Workspace name"/>
-
-      <div className="sidebar-actions sidebar-utilities">
-        {/* Import */}
-        <button type="button" onClick={()=>fileInputRef.current?.click()} className="side-action" title="Import (.xnote or .json)"><Upload size={15}/><span>Import</span></button>
-        <input ref={fileInputRef} type="file" onChange={handleImport} className="hidden" accept="application/json,.json,.xnote"/>
-        {/* Export dropdown */}
-        <div className="side-action-wrap">
-          <button type="button" onClick={()=>setExportMenuOpen(o=>!o)} className={`side-action ${exportMenuOpen?'active':''}`} title="Export workspace"><Download size={15}/><span>Export</span></button>
-          {exportMenuOpen && <div className="export-menu" role="menu">
-            <button type="button" role="menuitem" onClick={()=>{exportJson();setExportMenuOpen(false);}} className="export-menu-item"><FileText size={14}/><span>JSON backup</span></button>
-            <button type="button" role="menuitem" onClick={()=>{exportTxt();setExportMenuOpen(false);}} className="export-menu-item"><FileText size={14}/><span>Plain text (.txt)</span></button>
-            <button type="button" role="menuitem" onClick={()=>{exportPdf();setExportMenuOpen(false);}} className="export-menu-item"><Download size={14}/><span>Export PDF</span></button>
-          </div>}
-        </div>
-        <button type="button" onClick={()=>setViewMode(true)} className="side-action" title="View workspace" aria-label="View workspace"><Eye size={15}/><span>View</span></button>
-        <button type="button" onClick={save} disabled={!dirty||saving} className="side-action tablet-save-action" title={saving?'Saving…':dirty?'Save workspace':'Workspace saved'} aria-label="Save workspace"><Save size={15}/><span>Save</span></button>
-        <button type="button" onClick={()=>setSettingsOpen(o=>!o)} className={`side-action ${settingsOpen?'active':''}`} title="Settings (Ctrl+,)"><Settings size={15}/><span>Settings</span></button>
-      </div>
-
-      <div className="sidebar-save-row sidebar-bottom-save">
-        <span className={`save-indicator ${saving?'saving':dirty?'unsaved':'saved'}`}/>
-        <span className="save-label">{saving?'Saving…':dirty?'Unsaved':lastSaved?`Saved ${lastSaved.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}`:'On this device'}</span>
-        <button type="button" onClick={save} disabled={!dirty||saving} className="save-button"><Save size={13}/><span>Save</span></button>
-      </div>
-      <p className="sidebar-storage-copy sidebar-bottom-copy">{preferences.autosave?'Autosaves on this device.':'Autosave off — save manually.'}</p>
-      {status && <p role="status" className="sidebar-status sidebar-bottom-status">{status}</p>}
-
-      {settingsOpen && <div className="settings-panel sidebar-settings">
-        <div className="settings-heading"><h2>Settings</h2><button onClick={()=>setSettingsOpen(false)} className="icon-button" aria-label="Close settings"><X size={14}/></button></div>
-        <label className="setting-field"><span>Appearance</span><select value={preferences.theme} onChange={e=>setPreference('theme',e.target.value)} className="surface-input"><option value="light">Light</option><option value="dark">Dark</option><option value="system">System</option></select></label>
-        <label className="setting-field"><span>Google Fonts API key</span><input type="password" autoComplete="off" value={preferences.googleFontsApiKey||''} onChange={e=>setPreference('googleFontsApiKey',e.target.value.trim())} className="surface-input" placeholder="Optional · for full font search"/><small>Restrict the key to your site in Google Cloud Console.</small></label>
-        <div className="setting-field"><span>Accent</span><div className="flex gap-2">{Object.entries(ACCENTS).map(([k,c])=><button key={k} type="button" aria-label={c.label} aria-pressed={preferences.accent===k} onClick={()=>setPreference('accent',k)} className={`accent-swatch ${preferences.accent===k?'selected':''}`} style={{'--swatch':c.value}} title={c.label}/>)}</div></div>
-        <label className="setting-field"><span>Font size · {preferences.fontSize}px</span><input type="range" min="14" max="20" value={preferences.fontSize} onChange={e=>setPreference('fontSize',e.target.value)}/></label>
-        <label className="setting-field"><span>Autosave</span><select value={preferences.autosave?String(preferences.autosaveDelay):'off'} onChange={e=>{if(e.target.value==='off')setPreference('autosave',false);else{setPreference('autosaveDelay',Number(e.target.value));setPreference('autosave',true);}}} className="surface-input"><option value="off">Off</option><option value="300">0.3 s</option><option value="700">0.7 s</option><option value="1200">1.2 s</option></select></label>
-        <div className="shortcut-help"><strong>Shortcuts</strong><span>Undo · Ctrl+Z</span><span>Redo · Ctrl+Shift+Z</span><span>Save · Ctrl+S</span><span>Settings · Ctrl+,</span><span>Export · Ctrl+Shift+E</span></div>
-      </div>}
-
-      <div className="sidebar-tools-heading sidebar-create-heading">CREATE</div>
-      <nav className="sidebar-tools sidebar-create-tools" aria-label="Add section">{SECTION_MENU.map(([type,label,Icon])=><button type="button" key={type} onClick={()=>addBlock(type)} className="sidebar-tool"><Icon size={16}/><span>{label}</span><span className="tool-add">+</span></button>)}</nav>
-
-      <div className="sidebar-tools-heading sidebar-sections-heading">SECTIONS</div>
-      <nav className="sidebar-outline sidebar-section-list" aria-label="Jump to section">
-        {(!query||matchesGlobalNote) && <button type="button" onClick={()=>jumpToSection('quick-note')} className={`sidebar-outline-item ${activeSectionId==='quick-note'?'active':''}`}><FileText size={13}/><span>QUICK NOTE</span></button>}
-        {visibleBlocks.map(block => { const Icon=SECTION_MENU.find(([t])=>t===block.type)?.[2]||FileText; return <button type="button" key={block.id} onClick={()=>jumpToSection(block.id)} className={`sidebar-outline-item ${activeSectionId===block.id?'active':''}`} title={block.title}><Icon size={13}/><span>{block.title||block.type.toUpperCase()}</span></button>; })}
-      </nav>
-
-      <div className="sidebar-spacer" aria-hidden="true"/>
-      <div className="sidebar-foot"><Wand2 size={12}/><span>Local-first · stays in this browser</span></div>
-    </aside>
-
-    {/* ── Main ── */}
     <div className="app-main">
-      <header className="section-contextbar">
-        <div className="context-identity"><span>{brandName}</span><strong title={activeLabel}>{activeLabel}</strong></div>
+      {!viewMode && <header className="section-contextbar">
+        <div className="context-identity">
+          <strong className="topbar-brand"><Layout size={17}/> XencyNote</strong>
+          <input id="workspace-name" aria-label="Workspace name" value={brandName} maxLength={120} onChange={e=>{setBrandName(e.target.value);markDirty();}} className="workspace-name topbar-workspace-name" placeholder="Workspace name"/>
+        </div>
         <div className="context-tools">
           <span className="context-autosave-state"><i className={dirty?'is-dirty':''}/>{dirty?'UNSAVED':preferences.autosave?'LOCAL · AUTOSAVE':'LOCAL'}</span>
-          {viewMode && <button type="button" onClick={()=>setViewMode(false)} className="ctx-btn active" title="Return to Edit mode" aria-label="Edit mode"><Pencil size={14}/><span>Edit</span></button>}
-          {/* Search */}
           <label className="workspace-search">
             <Search size={14}/>
             <input ref={searchRef} aria-label="Search workspace" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search…"/>
             <kbd>Ctrl K</kbd>
           </label>
+          <button type="button" onClick={()=>{setSettingsOpen(false);setViewMode(true);}} className="context-action" title="View workspace" aria-label="View workspace"><Eye size={14}/><span>View</span></button>
+          <button type="button" onClick={()=>setSettingsOpen(o=>!o)} className={`context-action ${settingsOpen?'active':''}`} title="Settings (Ctrl+,)" aria-expanded={settingsOpen}><Settings size={14}/><span>Settings</span></button>
+          <button type="button" onClick={save} disabled={!dirty||saving} className="context-action topbar-save-action" title={saving?'Saving…':dirty?'Save workspace':'Workspace saved'} aria-label="Save workspace"><Save size={14}/><span>Save</span></button>
         </div>
-      </header>
+        {settingsOpen && <div className="settings-panel topbar-settings">
+          <div className="settings-heading"><h2>Settings</h2><button onClick={()=>setSettingsOpen(false)} className="icon-button" aria-label="Close settings"><X size={14}/></button></div>
+          <div className="settings-file-actions">
+            <button type="button" onClick={()=>fileInputRef.current?.click()} className="context-action"><Upload size={14}/><span>Import</span></button>
+            <input ref={fileInputRef} type="file" onChange={handleImport} className="hidden" accept="application/json,.json,.xnote"/>
+            <div className="side-action-wrap">
+              <button type="button" onClick={()=>setExportMenuOpen(o=>!o)} className={`context-action ${exportMenuOpen?'active':''}`} aria-expanded={exportMenuOpen}><Download size={14}/><span>Export</span></button>
+              {exportMenuOpen && <div className="export-menu" role="menu">
+                <button type="button" role="menuitem" onClick={()=>{exportJson();setExportMenuOpen(false);}} className="export-menu-item"><FileText size={14}/><span>JSON backup</span></button>
+                <button type="button" role="menuitem" onClick={()=>{exportRichText();setExportMenuOpen(false);}} className="export-menu-item"><FileText size={14}/><span>HTML</span></button>
+                <button type="button" role="menuitem" onClick={()=>{exportRtf();setExportMenuOpen(false);}} className="export-menu-item"><FileText size={14}/><span>Rich Text (.rtf)</span></button>
+                <button type="button" role="menuitem" onClick={()=>{exportPdf();setExportMenuOpen(false);}} className="export-menu-item"><Download size={14}/><span>Export PDF</span></button>
+              </div>}
+            </div>
+          </div>
+          {status && <p role="status" className="settings-status">{status}</p>}
+          <label className="setting-field"><span>Appearance</span><select value={preferences.theme} onChange={e=>setPreference('theme',e.target.value)} className="surface-input"><option value="light">Light</option><option value="dark">Dark</option><option value="system">System</option></select></label>
+          <label className="setting-field"><span>Google Fonts API key</span><input type="password" autoComplete="off" value={preferences.googleFontsApiKey||''} onChange={e=>setPreference('googleFontsApiKey',e.target.value.trim())} className="surface-input" placeholder="Optional · for full font search"/><small>Restrict the key to your site in Google Cloud Console.</small></label>
+          <div className="setting-field"><span>Accent</span><div className="flex gap-2">{Object.entries(ACCENTS).map(([k,c])=><button key={k} type="button" aria-label={c.label} aria-pressed={preferences.accent===k} onClick={()=>setPreference('accent',k)} className={`accent-swatch ${preferences.accent===k?'selected':''}`} style={{'--swatch':c.value}} title={c.label}/>)}</div></div>
+          <label className="setting-field"><span>Font size · {preferences.fontSize}px</span><input type="range" min="14" max="20" value={preferences.fontSize} onChange={e=>setPreference('fontSize',e.target.value)}/></label>
+          <label className="setting-field"><span>Autosave</span><select value={preferences.autosave?String(preferences.autosaveDelay):'off'} onChange={e=>{if(e.target.value==='off')setPreference('autosave',false);else{setPreference('autosaveDelay',Number(e.target.value));setPreference('autosave',true);}}} className="surface-input"><option value="off">Off</option><option value="300">0.3 s</option><option value="700">0.7 s</option><option value="1200">1.2 s</option></select></label>
+          <div className="shortcut-help"><strong>Shortcuts</strong><span>Undo · Ctrl+Z</span><span>Redo · Ctrl+Shift+Z</span><span>Save · Ctrl+S</span><span>Settings · Ctrl+,</span><span>Export · Ctrl+Shift+E</span></div>
+        </div>}
+      </header>}
+      {viewMode && <button type="button" onClick={()=>setViewMode(false)} className="view-mode-edit-button" title="Return to Edit mode" aria-label="Return to Edit mode"><Pencil size={15}/><span>Edit</span></button>}
+      {!viewMode && !settingsOpen && status.startsWith('Could not') && <div role="alert" className="topbar-error-toast">{status}</div>}
 
       <main className={`workspace-content ${viewMode?'is-view-mode':''}`}>
         <div className="print-document-title"><h1>{brandName}</h1><p>Workspace notes · Exported {new Date().toLocaleDateString()}</p></div>
         {query && <div className="search-summary" role="status">{matchedCount?`${matchedCount} result${matchedCount===1?'':'s'}`:`No results for "${search.trim()}"`}</div>}
 
         {/* Quick Note */}
-        {(!query||matchesGlobalNote) && <section data-section-id="quick-note" className={`workspace-note border ${viewMode?'is-view':''}`}>
+        {quickNoteVisible && (!query||matchesGlobalNote) && <section data-section-id="quick-note" className={`workspace-note border ${viewMode?'is-view':''}`}>
           <div className="mb-3 flex items-center gap-2 border-b pb-2.5">
             <FileText size={14} className="accent-text"/>
             {viewMode
@@ -1250,6 +1491,7 @@ export default function App() {
               : <input aria-label="Quick note title" value={globalNoteTitle} maxLength={120} onChange={e=>{setGlobalNoteTitle(e.target.value);markDirty();}} className="section-heading quick-note-title text-xs font-black tracking-[0.2em]" />
             }
             {query&&matchesGlobalNote&&<span className="match-chip">MATCH</span>}
+            {!viewMode && <button type="button" onClick={()=>{if(confirm('Delete the Quick Note and its contents? This cannot be undone.')){setQuickNoteVisible(false);setGlobalNote('');setGlobalNoteTitle('QUICK NOTE');setActiveSectionId(blocks[0]?.id||'');markDirty();}}} className="section-action-button is-icon is-danger ml-auto" title="Delete Quick Note" aria-label="Delete Quick Note"><Trash2 size={14}/></button>}
           </div>
           {viewMode
             ? <div className="rich-editor-view" dangerouslySetInnerHTML={{ __html: sanitizeHtml(globalNote) }}/>
@@ -1276,6 +1518,9 @@ export default function App() {
         </Section>)}
       </main>
     </div>
+    {!viewMode && <nav className="creation-dock" aria-label="Create section">
+      {SECTION_MENU.map(([type,label,Icon])=><button type="button" key={type} onClick={()=>addBlock(type)} className="creation-dock-button" title={`Add ${label.toLowerCase()}`}><Icon size={17}/><span>{label}</span></button>)}
+    </nav>}
   </div>;
 }
 
