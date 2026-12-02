@@ -56,7 +56,7 @@ function sanitizeHtml(html = '') {
     } catch { return ''; }
   };
   const serialize = node => {
-    if (node.nodeType === Node.TEXT_NODE) return escapeHtml(node.nodeValue || '');
+    if (node.nodeType === Node.TEXT_NODE) return escapeHtml(node.nodeValue || '').replace(/\u00a0/g, '&nbsp;');
     if (node.nodeType !== Node.ELEMENT_NODE) return '';
     const tag = node.tagName;
     if (node.namespaceURI !== htmlNamespace || discard.has(tag)) return '';
@@ -214,7 +214,7 @@ function makeBlock(type) {
     table:     { rows: [['COL 1','COL 2'],['','']] },
     color:     { swatches: [{ id: makeId(), hex: '#FF3F7F', label: 'Primary', usage: 'Brand' }] },
     font:      { fonts: [{ id: makeId(), family: 'Inter', usage: 'Headings', weight: 'Bold' }] },
-    link:      { links: [{ id: makeId(), url: 'https://', platform: 'Website' }] },
+    link:      { links: [{ id: makeId(), url: '', platform: 'Website' }] },
     logo:      { images: [] },
   }[type] || {};
   const title = type==='text' ? 'NOTE' : type==='logo' ? 'IMAGE RESOURCES' : `${type.toUpperCase()} SECTION`;
@@ -225,7 +225,11 @@ function normalizeBlock(block) {
   const type = ['text','code','checklist','table','color','font','link','logo'].includes(block.type) ? block.type : 'text';
   const data = block.data && typeof block.data === 'object' ? block.data : block;
   const title = type==='logo'&&block.title==='LOGO SECTION' ? 'IMAGE RESOURCES' : String(block.title||`${type.toUpperCase()} SECTION`);
-  return { ...makeBlock(type), ...data, id: UUID_RE.test(block.id) ? block.id : makeId(), type, title: title.slice(0,120), layout: type==='logo' ? 'stack' : data.layout, collapsed: Boolean(block.collapsed) };
+  const normalized = { ...makeBlock(type), ...data, id: UUID_RE.test(block.id) ? block.id : makeId(), type, title: title.slice(0,120), layout: type==='logo' ? 'stack' : data.layout, collapsed: Boolean(block.collapsed) };
+  if (type==='link' && Array.isArray(normalized.links)) {
+    normalized.links = normalized.links.map(link => link?.url==='https://' ? {...link,url:''} : link);
+  }
+  return normalized;
 }
 
 function normalizeImportedBlock(block) {
