@@ -611,10 +611,23 @@ function RichEditor({ value, onChange, placeholder, minHeight = 110, fontSize = 
     editor.dispatchEvent(new Event('input', { bubbles: true }));
   };
   const handlePaste = event => {
-    const html = event.clipboardData?.getData('text/html');
-    if (!html) return;
+    const clipboard = event.clipboardData;
+    if (!clipboard) return;
+    const plainText = clipboard.getData('text/plain');
+    const html = clipboard.getData('text/html');
+    if (!plainText && !html) return;
     event.preventDefault();
-    insertRichTextHtml(html);
+    // Rich text editors must ignore copied formatting. Prefer the clipboard's
+    // plain-text representation; use text extracted from HTML only when the
+    // source did not provide one. Code sections use textareas and keep their
+    // normal code-paste behavior.
+    let text = plainText;
+    if (!text && html) {
+      const parsed = new DOMParser().parseFromString(html, 'text/html');
+      text = parsed.body.innerText || parsed.body.textContent || '';
+    }
+    document.execCommand('insertText', false, text);
+    ref.current?.dispatchEvent(new Event('input', { bubbles: true }));
   };
   const handleDrop = event => {
     const html = event.dataTransfer?.getData('text/html');
