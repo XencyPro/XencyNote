@@ -554,7 +554,20 @@ function RichEditor({ value, onChange, placeholder, minHeight = 110, fontSize = 
   useEffect(() => {
     if (!ref.current) return;
     const safe = sanitizeHtml(value || '');
-    if (ref.current.innerHTML !== safe) { ref.current.innerHTML = safe; historyRef.current = { current: safe, past: [], future: [], bookmark: null, lastGroup: null }; bookmarkRef.current = null; updHist(); }
+    const editor = ref.current;
+    // Contenteditable may serialize the same text differently after a keystroke
+    // (for example a trailing space becomes &nbsp;). Only replace the DOM when
+    // its sanitized content actually differs, and preserve the caret if an
+    // external update needs to be applied while this editor still has focus.
+    if (sanitizeHtml(editor.innerHTML) !== safe) {
+      const hadFocus = editor === document.activeElement;
+      const bookmark = hadFocus ? captureEditorSelection(editor) : null;
+      editor.innerHTML = safe;
+      if (hadFocus) restoreEditorSelection(editor, bookmark);
+      historyRef.current = { current: safe, past: [], future: [], bookmark, lastGroup: null };
+      bookmarkRef.current = bookmark;
+      updHist();
+    }
     else if (historyRef.current.current === null) historyRef.current.current = safe;
   }, [value]);
   useEffect(() => { document.addEventListener('selectionchange', rememberSel); return () => document.removeEventListener('selectionchange', rememberSel); }, [rememberSel]);
